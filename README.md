@@ -80,7 +80,7 @@ This README documents performance optimisations implemented in DADA2, covering b
 
 ## GPU Optimisations
 
-### CUDA Acceleration (Nvidia GPU's Only)
+### CUDA Acceleration (Nvidia GPUs Only)
 
 #### Architecture
 
@@ -125,6 +125,28 @@ Memory-efficient batched processing for GPUs with limited VRAM (tested for 6GB V
 
 
 ## Installation & Usage
+
+### Building from Source (CPU only)
+
+Prerequisites:
+
+- R (>= 4.1.0, because `R/taxonomy.R` uses the native pipe `|>`) and GNU make.
+- The R packages in the `Imports` and `LinkingTo` fields of `DESCRIPTION`: Rcpp, RcppParallel, ggplot2 and reshape2 from CRAN; Biostrings, ShortRead, IRanges, XVector and BiocGenerics from Bioconductor. For example:
+  ```r
+  install.packages(c("Rcpp", "RcppParallel", "ggplot2", "reshape2", "BiocManager"))
+  BiocManager::install(c("Biostrings", "ShortRead", "IRanges", "XVector", "BiocGenerics"))
+  ```
+  Building RcppParallel from source needs `cmake`.
+- An x86-64 compiler and CPU with AVX2: `src/Makevars` always compiles with `-msse2 -mavx2 -fopenmp`.
+
+Then build and install from the root of the clone, without CUDA:
+
+```bash
+R CMD build --no-build-vignettes .
+R CMD INSTALL dada2_1.36.0.tar.gz
+```
+
+If no CUDA toolkit is found, the build prints `CUDA not found - compiling without GPU acceleration` and continues on the CPU.
 
 ### Current Status
 
@@ -171,10 +193,12 @@ nvidia-smi
 #### Step 2: Rebuild DADA2 with CUDA
 
 ```bash
-cd /home/joshua/Documents/repos/dada2
+cd dada2   # the root of your clone of this repository
 R CMD build --no-build-vignettes .
 R CMD INSTALL dada2_1.36.0.tar.gz
 ```
+
+`R CMD build` writes `dada2_<Version>.tar.gz`, with the version from `DESCRIPTION` (currently 1.36.0); install the file it produced.
 
 You should see:
 ```

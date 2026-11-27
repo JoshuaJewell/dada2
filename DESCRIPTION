@@ -15,7 +15,7 @@ Author: Benjamin Callahan <benjamin.j.callahan@gmail.com>, Paul McMurdie, Susan 
 License: LGPL-2
 LazyLoad: yes
 Depends:
-    R (>= 3.4.0),
+    R (>= 4.1.0),
     Rcpp (>= 0.12.0),
     methods (>= 3.4.0)
 Imports:
