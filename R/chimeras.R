@@ -139,6 +139,11 @@ isBimeraDenovo <- function(unqs, minFoldParentOverAbundance = 2, minParentAbunda
                      minParentAbundance=minParentAbundance,
                      minOneOffParentDistance=minOneOffParentDistance, maxShift=maxShift,
                      mc.cores=mc.cores)
+    # A worker that failed or was killed leaves a "try-error" or NULL, which unlist() below would turn
+    # into "no chimeras" or into flags shifted onto other sequences.
+    if(!all(vapply(bims, function(x) is.logical(x) && length(x) == 1L, logical(1)))) {
+      stop("A bimera worker failed; rerun with fewer threads or multithread=FALSE.")
+    }
     bims <- bims[order(mc.indices)]
   } else {
     bims <- lapply(seq_along(unqs.int), loopFun, unqs.loop=unqs.int, 
