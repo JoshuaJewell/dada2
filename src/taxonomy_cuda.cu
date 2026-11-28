@@ -35,8 +35,8 @@ __global__ void compute_genus_scores_kernel(
     if (seq_idx >= nseq || genus_idx >= ngenus_batch) return;
 
     int arraylen = d_arraylen[seq_idx];
-    int *karray = &d_karrays[seq_idx * max_arraylen];
-    float *lgk_v = &d_lgk_probability[genus_idx * n_kmers];
+    int *karray = &d_karrays[(size_t)seq_idx * max_arraylen];
+    float *lgk_v = &d_lgk_probability[(size_t)genus_idx * n_kmers];
 
     float logp = 0.0f;
 
@@ -47,7 +47,7 @@ __global__ void compute_genus_scores_kernel(
         logp += lgk_v[kmer];
     }
 
-    d_scores[seq_idx * ngenus_batch + genus_idx] = logp;
+    d_scores[(size_t)seq_idx * ngenus_batch + genus_idx] = logp;
 }
 
 // CUDA kernel: Find best genus per sequence using reduction
@@ -63,7 +63,7 @@ __global__ void find_best_genus_kernel(
 
     if (seq_idx >= nseq) return;
 
-    float *scores = &d_scores[seq_idx * ngenus_batch];
+    float *scores = &d_scores[(size_t)seq_idx * ngenus_batch];
     float max_logp = -1e30f;  // Very negative
     int max_g = -1;
 
@@ -101,8 +101,8 @@ __global__ void compute_bootstrap_scores_kernel(
     if (seq_idx >= nseq || boot_idx >= nboot || genus_idx >= ngenus_batch) return;
 
     int arraylen = d_boot_arraylen[seq_idx];
-    int *bootarray = &d_bootarrays[(seq_idx * nboot + boot_idx) * max_boot_arraylen];
-    float *lgk_v = &d_lgk_probability[genus_idx * n_kmers];
+    int *bootarray = &d_bootarrays[((size_t)seq_idx * nboot + boot_idx) * max_boot_arraylen];
+    float *lgk_v = &d_lgk_probability[(size_t)genus_idx * n_kmers];
 
     float logp = 0.0f;
 
@@ -112,7 +112,7 @@ __global__ void compute_bootstrap_scores_kernel(
         logp += lgk_v[kmer];
     }
 
-    d_scores[(seq_idx * nboot + boot_idx) * ngenus_batch + genus_idx] = logp;
+    d_scores[((size_t)seq_idx * nboot + boot_idx) * ngenus_batch + genus_idx] = logp;
 }
 
 // CUDA kernel: Find best genus for each bootstrap iteration
@@ -130,7 +130,7 @@ __global__ void find_best_bootstrap_genus_kernel(
 
     if (seq_idx >= nseq || boot_idx >= nboot) return;
 
-    float *scores = &d_scores[(seq_idx * nboot + boot_idx) * ngenus_batch];
+    float *scores = &d_scores[((size_t)seq_idx * nboot + boot_idx) * ngenus_batch];
     float max_logp = -1e30f;
     int max_g = -1;
 
@@ -182,6 +182,7 @@ extern "C" bool cuda_assign_taxonomy_batch(
     size_t genus_per_batch_mem = (size_t)n_kmers * sizeof(float);
 
     // Reserve 500MB for CUDA overhead
+    if (max_vram_mb <= 500) return false;
     size_t available_vram = (max_vram_mb - 500) * 1024 * 1024;
     size_t used_fixed = query_mem + result_mem;
 
@@ -226,9 +227,9 @@ extern "C" bool cuda_assign_taxonomy_batch(
 
     // Allocate device memory for query data (stays on GPU for all batches)
     int *d_karrays, *d_arraylen;
-    CUDA_CHECK(cudaMalloc(&d_karrays, nseq * max_arraylen * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_karrays, (size_t)nseq * max_arraylen * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_arraylen, nseq * sizeof(int)));
-    CUDA_CHECK(cudaMemcpy(d_karrays, h_karrays, nseq * max_arraylen * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_karrays, h_karrays, (size_t)nseq * max_arraylen * sizeof(int), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_arraylen, h_arraylen, nseq * sizeof(int), cudaMemcpyHostToDevice));
 
     // Allocate device memory for batch processing
@@ -262,7 +263,7 @@ extern "C" bool cuda_assign_taxonomy_batch(
         // Copy this batch of genera to GPU
         size_t batch_bytes = (size_t)ngenus_this_batch * n_kmers * sizeof(float);
         CUDA_CHECK(cudaMemcpy(d_lgk_batch,
-                             &h_lgk_probability[genus_start * n_kmers],
+                             &h_lgk_probability[(size_t)genus_start * n_kmers],
                              batch_bytes,
                              cudaMemcpyHostToDevice));
 
@@ -336,6 +337,7 @@ extern "C" bool cuda_assign_taxonomy_bootstrap(
     size_t result_mem = (size_t)nseq * nboot * sizeof(int);
 
     // Reserve 500MB for CUDA overhead
+    if (max_vram_mb <= 500) return false;
     size_t available_vram = (max_vram_mb - 500) * 1024 * 1024;
     size_t used_fixed = boot_data_mem + boot_len_mem + result_mem;
 
@@ -402,7 +404,7 @@ extern "C" bool cuda_assign_taxonomy_bootstrap(
         // Copy this batch of genera to GPU
         size_t batch_bytes = (size_t)ngenus_this_batch * n_kmers * sizeof(float);
         CUDA_CHECK(cudaMemcpy(d_lgk_batch,
-                             &h_lgk_probability[genus_start * n_kmers],
+                             &h_lgk_probability[(size_t)genus_start * n_kmers],
                              batch_bytes,
                              cudaMemcpyHostToDevice));
 

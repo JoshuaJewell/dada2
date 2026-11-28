@@ -691,6 +691,12 @@ Rcpp::List C_assign_taxonomy2(std::vector<std::string> seqs, std::vector<std::st
     cuda_success = try_cuda_assign_genus(seqs, k, n_kmers, ngenus,
                                           lgk_probability, C_rval, verbose);
   }
+  if (cuda_success) {
+    // Same rule as AssignParallel: sequences shorter than 50 nt are not classified
+    for(i=0;i<nseq;i++) {
+      if(seqs[i].size() < 50) { C_rval[i] = NA_INTEGER; }
+    }
+  }
 
   // CPU fallback or bootstrap processing
   if (!cuda_success) {
@@ -745,9 +751,17 @@ Rcpp::List C_assign_taxonomy2(std::vector<std::string> seqs, std::vector<std::st
       for(j=0;j<nlevel;j++) {
         C_rboot[i*nlevel+j] = 0;
       }
+      if(C_rval[i] == NA_INTEGER) { // Not classified (too short): no bootstrap, as on the CPU path
+        for(unsigned int boot=0;boot<NBOOT;boot++) {
+          C_rboot_tax[i*NBOOT + boot] = NA_INTEGER;
+        }
+        continue;
+      }
       int main_g = C_rval[i] - 1; // Get main genus assignment (1-indexed in C_rval)
       for(unsigned int boot=0;boot<NBOOT;boot++) {
-        int boot_g = C_rboot_tax[i*NBOOT + boot] - 1; // Convert from 1-indexed
+        int boot_tax = C_rboot_tax[i*NBOOT + boot];
+        if(boot_tax == NA_INTEGER) { continue; }
+        int boot_g = boot_tax - 1; // Convert from 1-indexed
         if(boot_g >= 0 && boot_g < (int)ngenus) {
           // Check if bootstrap genus matches main genus at each taxonomic level
           for(j=0;j<nlevel;j++) {
