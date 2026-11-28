@@ -1,7 +1,7 @@
 #include "dada.h"
 #include <Rcpp.h>
 #include <RcppParallel.h>
-#include <random>
+#include <cmath>
 #include <algorithm>
 #ifdef _OPENMP
 #include <omp.h>
@@ -76,17 +76,22 @@ unsigned int tax_karray(const char *seq, unsigned int k, int *karray) {
   return(j);
 }
 
-int get_best_genus(int *karray, float *out_logp, unsigned int arraylen, unsigned int n_kmers, unsigned int ngenus, float *lgk_probability) {
-  unsigned int pos;
-  float *lgk_v;
-  int kmer, g, max_g = -1;
-  float logp, max_logp = -FLT_MAX; // Init value to be replaced on first iteration
-  double rv; // Dummy random variable
-  unsigned int nmax=0; // Number of times the current max logp has been seen
-  std::random_device rd;  //Will be used to obtain a seed for the random number engine
-  std::mt19937 gen(rd()); //Standard mersenne_twister_engine seeded with rd()
-  std::uniform_real_distribution<> cunif(0.0, 1.0);
+// Number of leading taxonomic levels at which genera a and b agree
+static size_t shared_levels(const int *genusmat, size_t nlevel, int a, int b) {
+  size_t i = 0;
+  while(i < nlevel && genusmat[a*nlevel+i] == genusmat[b*nlevel+i]) { i++; }
+  return i;
+}
 
+// Fills tied with every genus that has the highest log probability for these kmers, in reference order
+static void get_best_genera(const int *karray, float *out_logp, unsigned int arraylen, size_t n_kmers, size_t ngenus,
+                            const float *lgk_probability, std::vector<int> &tied) {
+  unsigned int pos;
+  const float *lgk_v;
+  size_t g;
+  float logp, max_logp = -FLT_MAX;
+
+  tied.clear();
   for(g=0;g<ngenus;g++) {
     lgk_v = &lgk_probability[g*n_kmers];
     logp = 0.0;
@@ -94,80 +99,53 @@ int get_best_genus(int *karray, float *out_logp, unsigned int arraylen, unsigned
     // Take the product of the probabilitys -> sum of logs
     // This is the rate limiting step of the entire assignTaxonomy (on query sets of non-trival size)
     for(pos=0;pos<arraylen;pos++) {
-      kmer = karray[pos];
-      logp += lgk_v[kmer];
+      logp += lgk_v[karray[pos]];
       if(logp < max_logp) { break; }
     }
 
-    if(max_logp > 0 || logp>max_logp) { // Store if new max
+    if(tied.empty() || logp > max_logp) { // Store if new max
       max_logp = logp;
-      max_g = g;
-      nmax=1;
-    } else if (max_logp == logp) { // With uniform prob, store if equal to current max
-      nmax++;
-      rv = (double) cunif(gen);
-      if(rv < 1.0/nmax) {
-        max_g = g;
-      }
+      tied.clear();
+      tied.push_back(g);
+    } else if (max_logp == logp) {
+      tied.push_back(g);
     }
   }
   *out_logp = max_logp;
-  return max_g;
 }
 
-// OpenMP-parallelized version for large ngenus
-// Uses parallel reduction to find best genus across all threads
-// Only activates when NOT inside RcppParallel worker (avoids nested parallelism)
-int get_best_genus_parallel(int *karray, float *out_logp, unsigned int arraylen, unsigned int n_kmers, unsigned int ngenus, float *lgk_probability, bool allow_parallel) {
-  int max_g = -1;
-  float max_logp = -FLT_MAX;
+// Bootstrap support is a number of draws out of NBOOT, rounded down when draws were shared
+static int support_count(double support) {
+  return (int) std::floor(support + 1e-9);
+}
 
-#ifdef _OPENMP
-  // Only parallelize if:
-  // 1. We have many genera to check (overhead otherwise)
-  // 2. We're NOT inside a parallel region (avoid nested parallelism)
-  // 3. Caller explicitly allows parallelism
-  if(allow_parallel && ngenus > 50 && omp_get_level() == 0) {
-    // Allocate thread-local storage for scores
-    float *genus_scores = (float *) malloc(ngenus * sizeof(float));
-    if(genus_scores == NULL) {
-      // Fallback to serial version
-      return get_best_genus(karray, out_logp, arraylen, n_kmers, ngenus, lgk_probability);
+// The bootstrap draws for one sequence, scored against its call. Genera tied in a draw share its vote
+// equally: each level gets the fraction of them that agree with the call down to that level.
+static void cpu_bootstrap(const int *karray, unsigned int arraylen, int call, const double *unifs, size_t n_kmers,
+                          size_t ngenus, const float *lgk_probability, const int *genusmat, size_t nlevel,
+                          int *rboot, int *rboot_tax) {
+  int bootarray[9999/8];
+  unsigned int boot, i, booti = 0;
+  float logp;
+  std::vector<int> tied;
+  std::vector<double> support(nlevel, 0.0);
+  std::vector<int> hits(nlevel);
+
+  for(boot=0; boot<NBOOT; boot++) {
+    for(i=0; i<(arraylen/8); i++, booti++) {
+      bootarray[i] = karray[(int) (arraylen*unifs[booti])];
     }
+    get_best_genera(bootarray, &logp, (arraylen/8), n_kmers, ngenus, lgk_probability, tied);
+    rboot_tax[boot] = tied[0]+1; // 1-index for return
 
-    // Parallel computation of all genus scores
-    #pragma omp parallel for schedule(static)
-    for(int g=0; g<(int)ngenus; g++) {
-      float *lgk_v = &lgk_probability[g*n_kmers];
-      float logp = 0.0f;
-
-      // Inner loop: sum log probabilities
-      // Use SIMD hint for better optimization
-      #pragma omp simd reduction(+:logp)
-      for(unsigned int pos=0; pos<arraylen; pos++) {
-        int kmer = karray[pos];
-        logp += lgk_v[kmer];
-      }
-
-      genus_scores[g] = logp;
+    std::fill(hits.begin(), hits.end(), 0);
+    for(size_t t=0; t<tied.size(); t++) {
+      size_t depth = shared_levels(genusmat, nlevel, call, tied[t]);
+      for(size_t l=0; l<depth; l++) { hits[l]++; }
     }
-
-    // Serial max-finding (fast for this size)
-    for(unsigned int g=0; g<ngenus; g++) {
-      if(genus_scores[g] > max_logp) {
-        max_logp = genus_scores[g];
-        max_g = g;
-      }
-    }
-
-    free(genus_scores);
-    *out_logp = max_logp;
-    return max_g;
+    for(size_t l=0; l<nlevel; l++) { support[l] += (double) hits[l] / tied.size(); }
   }
-#endif
-
-  // Fall back to serial version for small ngenus, nested parallel, or no OpenMP
-  return get_best_genus(karray, out_logp, arraylen, n_kmers, ngenus, lgk_probability);
+  for(size_t l=0; l<nlevel; l++) { rboot[l] = support_count(support[l]); }
 }
 
 
@@ -198,45 +176,14 @@ struct BootstrapParallel : public RcppParallel::Worker
       k(k), n_kmers(n_kmers), ngenus(ngenus), nlevel(nlevel), max_arraylen(max_arraylen) {}
 
   void operator()(std::size_t begin, std::size_t end) {
-    size_t i, seqlen;
-    unsigned int boot, booti, arraylen;
-    int boot_g;
+    unsigned int arraylen;
     int karray[9999];
-    int bootarray[9999/8];
-    double *unifs;
-    float logp;
 
     for(std::size_t j=begin;j<end;j++) {
-      seqlen = seqs[j].size();
-      if(seqlen < 50 || C_rval[j] == NA_INTEGER) {
-        // Already set by GPU or too short - just set bootstrap to 0
-        for(i=0;i<nlevel;i++) {
-          C_rboot[j*nlevel+i] = 0;
-        }
-        for(boot=0;boot<NBOOT;boot++) {
-          C_rboot_tax[j*NBOOT + boot] = NA_INTEGER;
-        }
-      } else {
-        // GPU already found best genus (stored in C_rval)
-        // Just need to compute karray for bootstrap
-        arraylen = tax_karray(seqs[j].c_str(), k, karray);
-        unifs = &C_unifs[j*max_arraylen];
-
-        // Bootstrap loop
-        booti = 0;
-        for(boot=0; boot<NBOOT; boot++) {
-          for(i=0; i<(arraylen/8); i++, booti++) {
-            bootarray[i] = karray[(int) (arraylen*unifs[booti])];
-          }
-          boot_g = get_best_genus_parallel(bootarray, &logp, (arraylen/8), n_kmers, ngenus, lgk_probability, false);
-          C_rboot_tax[j*NBOOT+boot] = boot_g+1;
-          for(i=0; i<nlevel; i++) {
-            if(C_genusmat[boot_g*nlevel+i] > 0) {
-              C_rboot[j*nlevel+i]++;
-            }
-          }
-        }
-      }
+      if(C_rval[j] == NA_INTEGER) { continue; } // Too short: filled in by the caller
+      arraylen = tax_karray(seqs[j].c_str(), k, karray);
+      cpu_bootstrap(karray, arraylen, C_rval[j]-1, &C_unifs[j*max_arraylen], n_kmers, ngenus, lgk_probability,
+                    C_genusmat, nlevel, &C_rboot[j*nlevel], &C_rboot_tax[j*NBOOT]);
     }
   }
 };
@@ -252,33 +199,32 @@ struct AssignParallel : public RcppParallel::Worker
   int *C_rboot;
   int *C_rboot_tax;
 
-  // destination assignment array
+  // destination assignment arrays
   int *C_rval;
-  
+  int *C_depth;
+
   // parameters
   unsigned int k;
   size_t n_kmers;
   size_t ngenus, nlevel;
   unsigned int max_arraylen;
   bool try_rc;
-  
+
   // initialize with source and destination
   AssignParallel(std::vector<std::string> seqs, std::vector<std::string> rcs, float *lgk_probability,
-                 int *C_genusmat, double *C_unifs, int *C_rboot, int *C_rboot_tax, int *C_rval, 
+                 int *C_genusmat, double *C_unifs, int *C_rboot, int *C_rboot_tax, int *C_rval, int *C_depth,
                  unsigned int k, size_t n_kmers, size_t ngenus, size_t nlevel, unsigned int max_arraylen, bool try_rc)
-    : seqs(seqs), rcs(rcs), lgk_probability(lgk_probability), 
-      C_genusmat(C_genusmat), C_unifs(C_unifs), C_rboot(C_rboot), C_rboot_tax(C_rboot_tax), C_rval(C_rval), 
+    : seqs(seqs), rcs(rcs), lgk_probability(lgk_probability),
+      C_genusmat(C_genusmat), C_unifs(C_unifs), C_rboot(C_rboot), C_rboot_tax(C_rboot_tax), C_rval(C_rval), C_depth(C_depth),
       k(k), n_kmers(n_kmers), ngenus(ngenus), nlevel(nlevel), max_arraylen(max_arraylen), try_rc(try_rc) {}
 
   // Rprintf("Classify the sequences.\n");
   void operator()(std::size_t begin, std::size_t end) {
     size_t i, seqlen;
-    unsigned int boot, booti, arraylen, arraylen_rc;
-    int max_g, max_g_rc, boot_g;
+    unsigned int boot, arraylen, arraylen_rc;
     int karray[9999];
     int karray_rc[9999];
-    int bootarray[9999/8];
-    double *unifs;
+    std::vector<int> tied, tied_rc;
     float logp, logp_rc;
 
     for(std::size_t j=begin;j<end;j++) {
@@ -286,6 +232,7 @@ struct AssignParallel : public RcppParallel::Worker
       if(seqlen < 50) { // No assignment made for very short seqeunces
         // Now enter NA assignments and 0 bootstrap confidences for this sequence
         C_rval[j] = NA_INTEGER;
+        C_depth[j] = 0;
         for(i=0;i<nlevel;i++) {
           C_rboot[j*nlevel+i] = 0;
         }
@@ -295,40 +242,31 @@ struct AssignParallel : public RcppParallel::Worker
       } else {
         arraylen = tax_karray(seqs[j].c_str(), k, karray);
 
-        // Find best hit - disable inner parallelism since we're in RcppParallel worker
-        max_g = get_best_genus_parallel(karray, &logp, arraylen, n_kmers, ngenus, lgk_probability, false);
+        // Find the best hits
+        get_best_genera(karray, &logp, arraylen, n_kmers, ngenus, lgk_probability, tied);
         if(try_rc) { // see if rev-comp is a better match to refs
           arraylen_rc = tax_karray(rcs[j].c_str(), k, karray_rc);
           if(arraylen != arraylen_rc) { Rcpp::stop("Discrepancy between forward and RC arraylen."); }
-          max_g_rc = get_best_genus_parallel(karray_rc, &logp_rc, arraylen_rc, n_kmers, ngenus, lgk_probability, false);
+          get_best_genera(karray_rc, &logp_rc, arraylen_rc, n_kmers, ngenus, lgk_probability, tied_rc);
           if(logp_rc > logp) { // rev-comp is better, replace with it
-            max_g = max_g_rc;
+            tied.swap(tied_rc);
             memcpy(karray, karray_rc, arraylen * sizeof(int));
+          } else if(logp_rc == logp) { // both orientations tie: all their hits count
+            tied.insert(tied.end(), tied_rc.begin(), tied_rc.end());
           }
         }
-        
-        C_rval[j] = max_g+1; // 1-index for return
 
-        unifs = &C_unifs[j*max_arraylen];
-
-        // Bootstrap loop - keep serial to avoid conflict with RcppParallel outer loop
-        // RcppParallel already parallelizes across sequences, so this is efficient
-        booti = 0;
-        for(boot=0; boot<NBOOT; boot++) {
-          for(i=0; i<(arraylen/8); i++, booti++) {
-            bootarray[i] = karray[(int) (arraylen*unifs[booti])];
-          }
-          // Disable inner parallelism since we're in RcppParallel worker
-          boot_g = get_best_genus_parallel(bootarray, &logp, (arraylen/8), n_kmers, ngenus, lgk_probability, false);
-          C_rboot_tax[j*NBOOT+boot] = boot_g+1; // 1-index for return
-          for(i=0; i<nlevel; i++) {
-            if(C_genusmat[boot_g*nlevel+i] == C_genusmat[max_g*nlevel+i]) {
-              C_rboot[j*nlevel+i]++;
-            } else {
-              break;
-            }
-          }
+        // The call is only unambiguous down to the levels that all the tied genera share
+        size_t depth = nlevel;
+        for(i=1;i<tied.size();i++) {
+          depth = std::min(depth, shared_levels(C_genusmat, nlevel, tied[0], tied[i]));
         }
+        C_rval[j] = tied[0]+1; // 1-index for return
+        C_depth[j] = depth;
+
+        // RcppParallel already parallelizes across sequences, so the bootstrap runs serially
+        cpu_bootstrap(karray, arraylen, tied[0], &C_unifs[j*max_arraylen], n_kmers, ngenus, lgk_probability,
+                      C_genusmat, nlevel, &C_rboot[j*nlevel], &C_rboot_tax[j*NBOOT]);
       }
     } // for(std::size_t j=begin;j<end;j++)
   }
@@ -343,7 +281,10 @@ bool try_cuda_assign_genus(
     size_t n_kmers,
     size_t ngenus,
     float *lgk_probability,
+    int *C_genusmat,
+    size_t nlevel,
     int *C_rval,  // Output: best genus per sequence
+    int *C_depth, // Output: levels shared by all genera tied for best
     bool verbose
 ) {
 #ifdef HAVE_CUDA
@@ -377,12 +318,14 @@ bool try_cuda_assign_genus(
     int *h_arraylen = (int *) calloc(nseq, sizeof(int));
     int *h_best_genus = (int *) malloc(nseq * sizeof(int));
     float *h_best_logp = (float *) malloc(nseq * sizeof(float));
+    int *h_best_depth = (int *) malloc(nseq * sizeof(int));
 
-    if (!h_karrays || !h_arraylen || !h_best_genus || !h_best_logp) {
+    if (!h_karrays || !h_arraylen || !h_best_genus || !h_best_logp || !h_best_depth) {
         free(h_karrays);
         free(h_arraylen);
         free(h_best_genus);
         free(h_best_logp);
+        free(h_best_depth);
         if (verbose) Rprintf("Failed to allocate host memory for CUDA, falling back to CPU.\n");
         return false;
     }
@@ -397,15 +340,16 @@ bool try_cuda_assign_genus(
     // Call CUDA function
     if (verbose) Rprintf("Launching GPU genus classification...\n");
     bool success = cuda_assign_taxonomy_batch(
-        h_karrays, h_arraylen, lgk_probability,
-        h_best_genus, h_best_logp,
-        nseq, ngenus, n_kmers, max_arraylen, vram_mb
+        h_karrays, h_arraylen, lgk_probability, C_genusmat,
+        h_best_genus, h_best_logp, h_best_depth,
+        nseq, ngenus, n_kmers, max_arraylen, nlevel, vram_mb
     );
 
     if (success) {
         // Copy results
         for(size_t i = 0; i < nseq; i++) {
             C_rval[i] = h_best_genus[i] + 1;  // Convert to 1-indexed
+            C_depth[i] = h_best_depth[i];
         }
         if (verbose) Rprintf("GPU genus classification complete!\n");
     } else {
@@ -417,6 +361,7 @@ bool try_cuda_assign_genus(
     free(h_arraylen);
     free(h_best_genus);
     free(h_best_logp);
+    free(h_best_depth);
 
     return success;
 #else
@@ -432,7 +377,11 @@ bool try_cuda_assign_bootstrap(
     size_t n_kmers,
     size_t ngenus,
     float *lgk_probability,
+    int *C_genusmat,
+    size_t nlevel,
     double *C_unifs,
+    int *C_rval,      // Calls from the genus pass; NA_INTEGER where there is none
+    int *C_rboot,     // Output: support per sequence and level
     int *C_rboot_tax,
     unsigned int max_arraylen,
     bool verbose
@@ -456,12 +405,18 @@ bool try_cuda_assign_bootstrap(
     int *h_bootarrays = (int*)malloc(nseq * NBOOT * max_boot_arraylen * sizeof(int));
     int *h_boot_arraylen = (int*)malloc(nseq * sizeof(int));
     int *h_boot_genus = (int*)malloc(nseq * NBOOT * sizeof(int));
+    int *h_boot_n = (int*)malloc(nseq * NBOOT * sizeof(int));
+    int *h_boot_hits = (int*)malloc(nseq * NBOOT * nlevel * sizeof(int));
+    int *h_callmat = (int*)malloc(nseq * nlevel * sizeof(int));
 
-    if (!h_bootarrays || !h_boot_arraylen || !h_boot_genus) {
+    if (!h_bootarrays || !h_boot_arraylen || !h_boot_genus || !h_boot_n || !h_boot_hits || !h_callmat) {
         fprintf(stderr, "Failed to allocate host memory for bootstrap\n");
         free(h_bootarrays);
         free(h_boot_arraylen);
         free(h_boot_genus);
+        free(h_boot_n);
+        free(h_boot_hits);
+        free(h_callmat);
         return false;
     }
 
@@ -500,6 +455,13 @@ bool try_cuda_assign_bootstrap(
         }
     }
 
+    // The taxonomy of each call, which tied genera are compared against (-1 matches nothing)
+    for(size_t i = 0; i < nseq; i++) {
+        for(size_t l = 0; l < nlevel; l++) {
+            h_callmat[i*nlevel + l] = (C_rval[i] == NA_INTEGER) ? -1 : C_genusmat[(C_rval[i]-1)*nlevel + l];
+        }
+    }
+
     if (verbose) {
         Rprintf("Launching GPU bootstrap evaluation...\n");
     }
@@ -509,20 +471,36 @@ bool try_cuda_assign_bootstrap(
         h_bootarrays,
         h_boot_arraylen,
         lgk_probability,
+        C_genusmat,
+        h_callmat,
         h_boot_genus,
+        h_boot_n,
+        h_boot_hits,
         nseq,
         NBOOT,
         ngenus,
         n_kmers,
         max_boot_arraylen,
+        nlevel,
         vram_mb
     );
 
     if (success) {
-        // Copy results to output array
+        // Copy results to output arrays; genera tied in a draw share its vote, as in cpu_bootstrap
+        std::vector<double> support(nlevel);
         for(size_t i = 0; i < nseq; i++) {
+            std::fill(support.begin(), support.end(), 0.0);
             for(unsigned int boot = 0; boot < NBOOT; boot++) {
-                C_rboot_tax[i * NBOOT + boot] = h_boot_genus[i * NBOOT + boot] + 1; // Convert to 1-indexed
+                size_t d = i * NBOOT + boot;
+                C_rboot_tax[d] = h_boot_genus[d] + 1; // Convert to 1-indexed
+                if(h_boot_n[d] > 0) {
+                    for(size_t l = 0; l < nlevel; l++) {
+                        support[l] += (double) h_boot_hits[d*nlevel + l] / h_boot_n[d];
+                    }
+                }
+            }
+            for(size_t l = 0; l < nlevel; l++) {
+                C_rboot[i*nlevel + l] = support_count(support[l]);
             }
         }
 
@@ -551,6 +529,9 @@ bool try_cuda_assign_bootstrap(
     free(h_bootarrays);
     free(h_boot_arraylen);
     free(h_boot_genus);
+    free(h_boot_n);
+    free(h_boot_hits);
+    free(h_callmat);
 
     return success;
 #else
@@ -667,12 +648,14 @@ Rcpp::List C_assign_taxonomy2(std::vector<std::string> seqs, std::vector<std::st
   // Allocate return values, plus thread-safe C versions of source data
   Rcpp::IntegerVector rval(nseq);
   int *C_rval = (int *) malloc(nseq * sizeof(int)); //E
+  Rcpp::IntegerVector rdepth(nseq);
+  int *C_depth = (int *) calloc(nseq, sizeof(int)); //E
   Rcpp::IntegerMatrix rboot(nseq, nlevel);
   int *C_rboot = (int *) calloc(nseq * nlevel, sizeof(int)); //E
   Rcpp::IntegerMatrix rboot_tax(nseq, NBOOT);
   int *C_rboot_tax = (int *) malloc(nseq * NBOOT * sizeof(int)); //E
   int *C_genusmat = (int *) malloc(ngenus * nlevel * sizeof(int)); //E
-  if(C_rval == NULL || C_rboot == NULL || C_rboot_tax == NULL || C_genusmat == NULL) Rcpp::stop("Memory allocation failed.");
+  if(C_rval == NULL || C_rboot == NULL || C_rboot_tax == NULL || C_genusmat == NULL || C_depth == NULL) Rcpp::stop("Memory allocation failed.");
   for(i=0;i<ngenus;i++) {
     for(j=0;j<nlevel;j++) {
       C_genusmat[i*nlevel + j] = genusmat(i,j);
@@ -689,12 +672,15 @@ Rcpp::List C_assign_taxonomy2(std::vector<std::string> seqs, std::vector<std::st
   // For now, CUDA does forward strand only, CPU handles reverse complement
   if (!try_rc) {
     cuda_success = try_cuda_assign_genus(seqs, k, n_kmers, ngenus,
-                                          lgk_probability, C_rval, verbose);
+                                          lgk_probability, C_genusmat, nlevel, C_rval, C_depth, verbose);
   }
   if (cuda_success) {
     // Same rule as AssignParallel: sequences shorter than 50 nt are not classified
     for(i=0;i<nseq;i++) {
-      if(seqs[i].size() < 50) { C_rval[i] = NA_INTEGER; }
+      if(seqs[i].size() < 50) {
+        C_rval[i] = NA_INTEGER;
+        C_depth[i] = 0;
+      }
     }
   }
 
@@ -704,7 +690,7 @@ Rcpp::List C_assign_taxonomy2(std::vector<std::string> seqs, std::vector<std::st
       Rprintf("Using CPU-parallel taxonomy assignment.\n");
     }
 
-    AssignParallel assignParallel(seqs, rcs, lgk_probability, C_genusmat, C_unifs, C_rboot, C_rboot_tax, C_rval, k, n_kmers, ngenus, nlevel, max_arraylen, try_rc);
+    AssignParallel assignParallel(seqs, rcs, lgk_probability, C_genusmat, C_unifs, C_rboot, C_rboot_tax, C_rval, C_depth, k, n_kmers, ngenus, nlevel, max_arraylen, try_rc);
 
     // Optimized grain size for better CPU utilization
     int TAX_GRAIN_SIZE = 4;  // Process 4 sequences per task
@@ -720,8 +706,8 @@ Rcpp::List C_assign_taxonomy2(std::vector<std::string> seqs, std::vector<std::st
     // CUDA succeeded for genus classification
     // Try GPU for bootstrap as well (much faster than CPU for large databases)
     bool bootstrap_success = try_cuda_assign_bootstrap(seqs, k, n_kmers, ngenus,
-                                                        lgk_probability, C_unifs,
-                                                        C_rboot_tax, max_arraylen, verbose);
+                                                        lgk_probability, C_genusmat, nlevel, C_unifs, C_rval,
+                                                        C_rboot, C_rboot_tax, max_arraylen, verbose);
 
     if (!bootstrap_success) {
       // GPU bootstrap failed - fall back to CPU bootstrap
@@ -746,39 +732,30 @@ Rcpp::List C_assign_taxonomy2(std::vector<std::string> seqs, std::vector<std::st
       }
     }
 
-    // Compute C_rboot from C_rboot_tax (count how many times each level was hit)
+    // Not classified (too short): no bootstrap, as on the CPU path
     for(i=0;i<nseq;i++) {
+      if(C_rval[i] != NA_INTEGER) { continue; }
       for(j=0;j<nlevel;j++) {
         C_rboot[i*nlevel+j] = 0;
       }
-      if(C_rval[i] == NA_INTEGER) { // Not classified (too short): no bootstrap, as on the CPU path
-        for(unsigned int boot=0;boot<NBOOT;boot++) {
-          C_rboot_tax[i*NBOOT + boot] = NA_INTEGER;
-        }
-        continue;
-      }
-      int main_g = C_rval[i] - 1; // Get main genus assignment (1-indexed in C_rval)
       for(unsigned int boot=0;boot<NBOOT;boot++) {
-        int boot_tax = C_rboot_tax[i*NBOOT + boot];
-        if(boot_tax == NA_INTEGER) { continue; }
-        int boot_g = boot_tax - 1; // Convert from 1-indexed
-        if(boot_g >= 0 && boot_g < (int)ngenus) {
-          // Check if bootstrap genus matches main genus at each taxonomic level
-          for(j=0;j<nlevel;j++) {
-            if(C_genusmat[boot_g*nlevel+j] == C_genusmat[main_g*nlevel+j]) {
-              C_rboot[i*nlevel+j]++;
-            } else {
-              break; // Stop checking further levels when mismatch occurs
-            }
-          }
-        }
+        C_rboot_tax[i*NBOOT + boot] = NA_INTEGER;
       }
+    }
+  }
+
+  // Where the genera tied for best disagree there is no call, so no support either (otherwise the
+  // value would be that of whichever tied genus comes first)
+  for(i=0;i<nseq;i++) {
+    for(j=C_depth[i];j<nlevel;j++) {
+      C_rboot[i*nlevel+j] = 0;
     }
   }
 
   // Copy from C-versions back to R objects
   for(i=0;i<nseq;i++) {
     rval(i) = C_rval[i];
+    rdepth(i) = C_depth[i];
   }
   for(i=0;i<nseq;i++) {
     for(j=0;j<nlevel;j++) {
@@ -795,11 +772,12 @@ Rcpp::List C_assign_taxonomy2(std::vector<std::string> seqs, std::vector<std::st
   free(C_rboot_tax);
   free(C_unifs);
   free(C_rval);
+  free(C_depth);
   free(C_genusmat);
   free(genus_num_plus1);
   free(kmer_prior);
   free(ref_kv);
   free(lgk_probability);
 
-  return(Rcpp::List::create(_["tax"]=rval, _["boot"]=rboot, _["boot_tax"]=rboot_tax));
+  return(Rcpp::List::create(_["tax"]=rval, _["boot"]=rboot, _["boot_tax"]=rboot_tax, _["depth"]=rdepth));
 }

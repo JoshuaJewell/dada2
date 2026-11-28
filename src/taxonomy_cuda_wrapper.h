@@ -16,12 +16,15 @@ bool cuda_assign_taxonomy_batch(
     int *h_karrays,
     int *h_arraylen,
     float *h_lgk_probability,
+    int *h_genusmat,
     int *h_best_genus,
     float *h_best_logp,
+    int *h_best_depth,
     int nseq,
     int ngenus,
     int n_kmers,
     int max_arraylen,
+    int nlevel,
     size_t max_vram_mb
 );
 
@@ -30,12 +33,17 @@ bool cuda_assign_taxonomy_bootstrap(
     int *h_bootarrays,
     int *h_boot_arraylen,
     float *h_lgk_probability,
+    int *h_genusmat,
+    int *h_callmat,
     int *h_boot_genus,
+    int *h_boot_n,
+    int *h_boot_hits,
     int nseq,
     int nboot,
     int ngenus,
     int n_kmers,
     int max_boot_arraylen,
+    int nlevel,
     size_t max_vram_mb
 );
 
