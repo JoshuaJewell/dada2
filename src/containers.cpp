@@ -57,7 +57,6 @@ Bi *bi_new(unsigned int totraw) {
   if (bi->raw == NULL)  Rcpp::stop("Memory allocation failed.");
   bi->maxraw = RAWBUF;
   bi->totraw = totraw;
-  bi->comp.reserve(totraw);  // Pre-reserve to avoid reallocations
   bi->center = NULL;
   strcpy(bi->seq, "");
   bi->update_e = true;
